@@ -4,7 +4,32 @@
 [![Platform](https://img.shields.io/badge/Platform-iOS%2015.0%2B-blue.svg?style=flat-square)](https://developer.apple.com/ios/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg?style=flat-square)](LICENSE)
 
-A powerful, thread-safe, singleton-based **PDFKit** utility for iOS to manage, edit, sign, and flatten PDF AcroForms with ease.
+A powerful, thread-safe, singleton-based **PDFKit** utility for iOS to create, populate, sign, persist, and flatten PDF AcroForms with ease.
+
+---
+
+## 📑 Table of Contents
+
+- [✨ Features](#-features)
+- [📋 Requirements](#-requirements)
+- [📦 Installation](#-installation)
+  - [Swift Package Manager (SPM)](#swift-package-manager-spm)
+  - [Manual](#manual)
+- [🚀 Quick Start (UIKit)](#-quick-start-uikit)
+  - [1. Load a PDF Document](#1-load-a-pdf-document)
+  - [2. Preview in a PDFView](#2-preview-in-a-pdfview)
+  - [3. Add Form Fields](#3-add-form-fields)
+  - [4. Query and Update Form Values](#4-query-and-update-form-values)
+  - [5. Stamp a Signature Image](#5-stamp-a-signature-image)
+  - [6. Save Drafts vs. Export Flattened PDF](#6-save-drafts-vs-export-flattened-pdf)
+  - [7. Delegate Lifecycle Callbacks](#7-delegate-lifecycle-callbacks)
+- [📱 SwiftUI Integration](#-swiftui-integration)
+- [📐 PDF Coordinates & Field Geometry](#-pdf-coordinates--field-geometry)
+- [🛠️ API Reference](#️-api-reference)
+- [⚠️ Error Handling](#️-error-handling)
+- [🧪 Running Unit Tests](#-running-unit-tests)
+- [🤝 Contributing](#-contributing)
+- [📄 License](#-license)
 
 ---
 
@@ -48,8 +73,8 @@ dependencies: [
 
 Or in Xcode:
 1. Navigate to **File** > **Add Package Dependencies...**
-2. Enter the repository URL.
-3. Select the version or branch.
+2. Enter `https://github.com/bhargavkukadiya/PDFFormHelper.git` into the search bar.
+3. Select your dependency rule and click **Add Package**.
 
 ### Manual
 
@@ -57,7 +82,7 @@ Drag and drop `Sources/PDFFormHelper/PDFFormHelper.swift` directly into your Xco
 
 ---
 
-## 🚀 Quick Start
+## 🚀 Quick Start (UIKit)
 
 ### 1. Load a PDF Document
 
@@ -73,7 +98,7 @@ let document = try PDFFormHelper.shared.loadDocument(from: fileURL)
 // From app bundle
 let document = try PDFFormHelper.shared.loadBundledDocument(named: "ApplicationForm")
 
-// From Data
+// From raw Data
 let document = try PDFFormHelper.shared.loadDocument(from: pdfData)
 
 // Download from remote URL (async)
@@ -264,6 +289,71 @@ final class FormViewController: UIViewController, PDFFormHelperDelegate {
 
 ---
 
+## 📱 SwiftUI Integration
+
+You can easily embed `PDFFormHelper` in a SwiftUI application using `UIViewRepresentable`:
+
+```swift
+import SwiftUI
+import PDFKit
+import PDFFormHelper
+
+struct PDFKitRepresentedView: UIViewRepresentable {
+    let document: PDFDocument
+
+    func makeUIView(context: Context) -> PDFView {
+        let pdfView = PDFView()
+        pdfView.document = document
+        pdfView.autoScales = true
+        pdfView.displayMode = .singlePageContinuous
+        return pdfView
+    }
+
+    func updateUIView(_ uiView: PDFView, context: Context) {
+        uiView.document = document
+    }
+}
+
+struct PDFFormScreen: View {
+    @State private var document: PDFDocument?
+    @State private var errorMessage: String?
+
+    var body: some View {
+        VStack {
+            if let document {
+                PDFKitRepresentedView(document: document)
+            } else {
+                ProgressView("Loading PDF...")
+            }
+        }
+        .task {
+            do {
+                if let url = Bundle.main.url(forResource: "SampleForm", withExtension: "pdf") {
+                    document = try PDFFormHelper.shared.loadDocument(from: url)
+                }
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+}
+```
+
+---
+
+## 📐 PDF Coordinates & Field Geometry
+
+PDFKit uses standard PDF page coordinate geometry:
+- **Origin `(0, 0)`**: Bottom-left corner of the page.
+- **X-axis**: Extends rightward.
+- **Y-axis**: Extends upward (contrary to UIKit's top-left origin).
+- **Units**: Points (`1 point = 1/72 inch`). A standard US Letter page is `612 × 792` points.
+
+> [!TIP]
+> When adding fields near the top of a standard US Letter page (height 792 pt), use Y-coordinates between `600` and `750`. `PDFFormHelper` and `ImageStampAnnotation` automatically handle coordinate inversion during signature stamping and rendering.
+
+---
+
 ## 🛠️ API Reference
 
 | Method / Property | Description |
@@ -312,6 +402,18 @@ final class FormViewController: UIViewController, PDFFormHelperDelegate {
 
 ---
 
+## 🧪 Running Unit Tests
+
+Run the test suite using `xcodebuild` targeting any iOS Simulator:
+
+```bash
+xcodebuild test \
+  -scheme PDFFormHelper \
+  -destination 'platform=iOS Simulator,name=iPhone 17'
+```
+
+---
+
 ## 🤝 Contributing
 
 Contributions are welcome! If you find a bug or have a feature suggestion:
@@ -325,4 +427,4 @@ Contributions are welcome! If you find a bug or have a feature suggestion:
 
 ## 📄 License
 
-Distributed under the MIT License. See `LICENSE` for details.
+Distributed under the MIT License. See [LICENSE](LICENSE) for details.
