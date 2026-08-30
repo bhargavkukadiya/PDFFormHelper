@@ -11,8 +11,8 @@
 ///
 /// **Design:**
 /// - Singleton access via `PDFFormHelper.shared` and protocol abstraction via `PDFFormHelperProtocol`.
-/// - Thread-safe field operations synchronized via a dedicated serial queue.
-/// - Main-thread safe delegate callbacks (`PDFFormHelperDelegate`).
+/// - Thread-safe operations isolated to `@MainActor` for seamless UIKit and PDFKit compatibility.
+/// - Main-thread delegate callbacks (`PDFFormHelperDelegate`).
 /// - Coordinate-safe signature stamping with `ImageStampAnnotation`.
 ///
 /// © 2026
@@ -25,16 +25,26 @@ import PDFKit
 // MARK: - Enums
 
 /// Enumerates the types of AcroForm fields the helper can create.
-enum PDFFormFieldType {
-    case text
+public enum PDFFormFieldType: Equatable {
+    case text(isMultiline: Bool = false)
     case checkbox
-    case radioButton
+    case radioButton(stateValue: String = "Yes")
     case choice(options: [String])
     case signature
+
+    /// Convenience accessor for standard single-line text fields.
+    public static var text: PDFFormFieldType {
+        .text(isMultiline: false)
+    }
+
+    /// Convenience accessor for standard radio button fields with default state value "Yes".
+    public static var radioButton: PDFFormFieldType {
+        .radioButton(stateValue: "Yes")
+    }
 }
 
 /// Errors specific to PDF form operations.
-enum PDFFormHelperError: LocalizedError {
+public enum PDFFormHelperError: LocalizedError {
     case documentNotLoaded
     case pageOutOfRange(index: Int, totalPages: Int)
     case fieldNotFound(name: String)
@@ -43,8 +53,9 @@ enum PDFFormHelperError: LocalizedError {
     case flattenedSaveFailed(underlyingError: Error?)
     case invalidFileURL
     case signatureStampFailed
+    case noDraftAvailable
 
-    var errorDescription: String? {
+    public var errorDescription: String? {
         switch self {
         case .documentNotLoaded:
             return "No PDF document is currently loaded."
@@ -62,6 +73,8 @@ enum PDFFormHelperError: LocalizedError {
             return "The provided file URL is invalid or inaccessible."
         case .signatureStampFailed:
             return "Failed to stamp signature image onto the annotation."
+        case .noDraftAvailable:
+            return "No draft has been saved in this session to reopen."
         }
     }
 }
@@ -69,8 +82,9 @@ enum PDFFormHelperError: LocalizedError {
 // MARK: - Delegate Protocol
 
 /// Delegate protocol for receiving lifecycle callbacks from `PDFFormHelper`.
-/// All delegate callbacks are guaranteed to be dispatched on the main thread.
-protocol PDFFormHelperDelegate: AnyObject {
+/// All delegate callbacks are dispatched on the main thread.
+@MainActor
+public protocol PDFFormHelperDelegate: AnyObject {
     func pdfFormHelper(_ helper: PDFFormHelper, didLoadDocument document: PDFDocument)
     func pdfFormHelper(_ helper: PDFFormHelper, didSaveDraftTo url: URL)
     func pdfFormHelper(_ helper: PDFFormHelper, didSaveFlattenedTo url: URL)
@@ -82,7 +96,7 @@ protocol PDFFormHelperDelegate: AnyObject {
 
 // MARK: - Default Delegate Implementations
 
-extension PDFFormHelperDelegate {
+public extension PDFFormHelperDelegate {
     func pdfFormHelper(_ helper: PDFFormHelper, didLoadDocument document: PDFDocument) {}
     func pdfFormHelper(_ helper: PDFFormHelper, didSaveDraftTo url: URL) {}
     func pdfFormHelper(_ helper: PDFFormHelper, didSaveFlattenedTo url: URL) {}
@@ -95,7 +109,8 @@ extension PDFFormHelperDelegate {
 // MARK: - Helper Protocol
 
 /// Protocol defining the API surface for `PDFFormHelper`, enabling dependency injection and mockability.
-protocol PDFFormHelperProtocol: AnyObject {
+@MainActor
+public protocol PDFFormHelperProtocol: AnyObject {
     var currentDocument: PDFDocument? { get }
     var lastDraftURL: URL? { get }
     var isDocumentLoaded: Bool { get }
@@ -138,48 +153,39 @@ protocol PDFFormHelperProtocol: AnyObject {
 
 /// Singleton helper for AcroField PDF template manipulation.
 /// Access via `PDFFormHelper.shared`.
-final class PDFFormHelper: PDFFormHelperProtocol {
+@MainActor
+public final class PDFFormHelper: PDFFormHelperProtocol {
 
     // MARK: - Singleton
 
-    static let shared = PDFFormHelper()
+    public static let shared = PDFFormHelper()
 
     // MARK: - Properties
 
     /// The currently loaded PDF document. `nil` when no document is open.
-    private(set) var currentDocument: PDFDocument?
+    public private(set) var currentDocument: PDFDocument?
 
     /// File URL of the most recently saved draft, enabling reopen workflows.
-    private(set) var lastDraftURL: URL?
+    public private(set) var lastDraftURL: URL?
 
     /// Delegate for lifecycle event callbacks. Held weakly to prevent retain cycles.
-    weak var delegate: PDFFormHelperDelegate?
-
-    /// Serial queue used to serialise field mutations and read queries.
-    private let fieldOperationQueue = DispatchQueue(label: "com.pdfformhelper.fieldOps")
+    public weak var delegate: PDFFormHelperDelegate?
 
     /// Indicates whether a document is currently loaded and ready for operations.
-    var isDocumentLoaded: Bool { currentDocument != nil }
+    public var isDocumentLoaded: Bool { currentDocument != nil }
 
     /// The number of pages in the currently loaded document, or `0` if none is loaded.
-    var pageCount: Int { currentDocument?.pageCount ?? 0 }
+    public var pageCount: Int { currentDocument?.pageCount ?? 0 }
 
     // MARK: - Init
 
     private init() {}
 
-    // MARK: - Main-Thread Delegate Dispatch
+    // MARK: - Delegate Notification Dispatch
 
-    private func notifyDelegate(_ block: @escaping (PDFFormHelperDelegate) -> Void) {
+    private func notifyDelegate(_ block: (PDFFormHelperDelegate) -> Void) {
         guard let delegate else { return }
-        if Thread.isMainThread {
-            block(delegate)
-        } else {
-            DispatchQueue.main.async { [weak delegate] in
-                guard let delegate else { return }
-                block(delegate)
-            }
-        }
+        block(delegate)
     }
 
     // MARK: - Document Loading
@@ -189,7 +195,7 @@ final class PDFFormHelper: PDFFormHelperProtocol {
     /// - Parameter url: Local file URL to the PDF.
     /// - Returns: The loaded `PDFDocument`.
     @discardableResult
-    func loadDocument(from url: URL) throws -> PDFDocument {
+    public func loadDocument(from url: URL) throws -> PDFDocument {
         guard url.isFileURL, FileManager.default.fileExists(atPath: url.path) else {
             let error = PDFFormHelperError.invalidFileURL
             notifyDelegate { $0.pdfFormHelper(self, didFailWithError: error) }
@@ -200,6 +206,7 @@ final class PDFFormHelper: PDFFormHelperProtocol {
             notifyDelegate { $0.pdfFormHelper(self, didFailWithError: error) }
             throw error
         }
+        rehydrateCustomAnnotations(in: document)
         currentDocument = document
         notifyDelegate { $0.pdfFormHelper(self, didLoadDocument: document) }
         return document
@@ -210,12 +217,13 @@ final class PDFFormHelper: PDFFormHelperProtocol {
     /// - Parameter data: The raw PDF bytes.
     /// - Returns: The loaded `PDFDocument`.
     @discardableResult
-    func loadDocument(from data: Data) throws -> PDFDocument {
+    public func loadDocument(from data: Data) throws -> PDFDocument {
         guard let document = PDFDocument(data: data) else {
             let error = PDFFormHelperError.invalidFileURL
             notifyDelegate { $0.pdfFormHelper(self, didFailWithError: error) }
             throw error
         }
+        rehydrateCustomAnnotations(in: document)
         currentDocument = document
         notifyDelegate { $0.pdfFormHelper(self, didLoadDocument: document) }
         return document
@@ -225,11 +233,11 @@ final class PDFFormHelper: PDFFormHelperProtocol {
     ///
     /// - Parameters:
     ///   - fileName: The resource name (without extension).
-    ///   - extension: The file extension (default: `"pdf"`).
+    ///   - ext: The file extension (default: `"pdf"`).
     ///   - bundle: The bundle to search (default: `.main`).
     /// - Returns: The loaded `PDFDocument`.
     @discardableResult
-    func loadBundledDocument(
+    public func loadBundledDocument(
         named fileName: String,
         withExtension ext: String = "pdf",
         in bundle: Bundle = .main
@@ -247,7 +255,7 @@ final class PDFFormHelper: PDFFormHelperProtocol {
     /// - Parameter remoteURL: The HTTP/HTTPS URL to download from.
     /// - Returns: The loaded `PDFDocument`.
     @discardableResult
-    func downloadDocument(from remoteURL: URL) async throws -> PDFDocument {
+    public func downloadDocument(from remoteURL: URL) async throws -> PDFDocument {
         let (data, response) = try await URLSession.shared.data(from: remoteURL)
 
         guard let httpResponse = response as? HTTPURLResponse,
@@ -260,10 +268,10 @@ final class PDFFormHelper: PDFFormHelperProtocol {
         return try loadDocument(from: data)
     }
 
-    /// Unloads the current document and resets helper state.
-    func unloadDocument() {
+    /// Unloads the current document and resets document state.
+    /// Preserves `lastDraftURL` so `reopenLastDraft()` continues to function.
+    public func unloadDocument() {
         currentDocument = nil
-        lastDraftURL = nil
     }
 
     // MARK: - Preview
@@ -274,7 +282,7 @@ final class PDFFormHelper: PDFFormHelperProtocol {
     ///   - displayMode: Page display mode (default: `.singlePageContinuous`).
     ///   - autoScales: Whether to auto-scale to fit the view (default: `true`).
     /// - Returns: A configured `PDFView`.
-    func previewView(
+    public func previewView(
         displayMode: PDFDisplayMode = .singlePageContinuous,
         autoScales: Bool = true
     ) throws -> PDFView {
@@ -291,35 +299,31 @@ final class PDFFormHelper: PDFFormHelperProtocol {
     // MARK: - Field Query
 
     /// Returns all annotation-based form fields across the entire document.
-    func allFields() throws -> [PDFAnnotation] {
+    public func allFields() throws -> [PDFAnnotation] {
         guard let document = currentDocument else {
             throw PDFFormHelperError.documentNotLoaded
         }
-        return fieldOperationQueue.sync {
-            var fields: [PDFAnnotation] = []
-            for pageIndex in 0..<document.pageCount {
-                guard let page = document.page(at: pageIndex) else { continue }
-                let formAnnotations = page.annotations.filter { isFormField($0) }
-                fields.append(contentsOf: formAnnotations)
-            }
-            return fields
+        var fields: [PDFAnnotation] = []
+        for pageIndex in 0..<document.pageCount {
+            guard let page = document.page(at: pageIndex) else { continue }
+            let formAnnotations = page.annotations.filter { isFormField($0) }
+            fields.append(contentsOf: formAnnotations)
         }
+        return fields
     }
 
     /// Returns all form field annotations on a specific page.
     ///
     /// - Parameter pageIndex: Zero-based page index.
-    func fields(onPage pageIndex: Int) throws -> [PDFAnnotation] {
+    public func fields(onPage pageIndex: Int) throws -> [PDFAnnotation] {
         let page = try validatedPage(at: pageIndex)
-        return fieldOperationQueue.sync {
-            page.annotations.filter { isFormField($0) }
-        }
+        return page.annotations.filter { isFormField($0) }
     }
 
     /// Finds a field by its name across the entire document.
     ///
     /// - Parameter name: The unique field name.
-    func field(named name: String) throws -> PDFAnnotation {
+    public func field(named name: String) throws -> PDFAnnotation {
         let allFormFields = try allFields()
         guard let match = allFormFields.first(where: { $0.fieldName == name }) else {
             throw PDFFormHelperError.fieldNotFound(name: name)
@@ -328,8 +332,9 @@ final class PDFFormHelper: PDFFormHelperProtocol {
     }
 
     /// Returns all unique field names present in the document.
-    func allFieldNames() throws -> [String] {
-        try allFields().compactMap { $0.fieldName }
+    public func allFieldNames() throws -> [String] {
+        let names = try allFields().compactMap { $0.fieldName }
+        return Array(NSOrderedSet(array: names)).compactMap { $0 as? String }
     }
 
     // MARK: - Add Field
@@ -337,12 +342,12 @@ final class PDFFormHelper: PDFFormHelperProtocol {
     /// Adds a new form field to a specific page.
     ///
     /// - Parameters:
-    ///   - name: Unique field identifier.
+    ///   - name: Field identifier (groups of radio buttons share the same name).
     ///   - type: The field type to create.
     ///   - bounds: The frame rectangle (in PDF page coordinates).
     ///   - pageIndex: Zero-based page index.
     ///   - defaultValue: Optional default value for the field.
-    func addField(
+    public func addField(
         named name: String,
         type: PDFFormFieldType,
         bounds: CGRect,
@@ -353,19 +358,29 @@ final class PDFFormHelper: PDFFormHelperProtocol {
             throw PDFFormHelperError.documentNotLoaded
         }
 
-        let existingNames = (try? allFieldNames()) ?? []
-        guard !existingNames.contains(name) else {
-            let error = PDFFormHelperError.duplicateFieldName(name: name)
-            notifyDelegate { $0.pdfFormHelper(self, didFailWithError: error) }
-            throw error
+        let existingFields = (try? allFields()) ?? []
+        let existingNames = existingFields.compactMap { $0.fieldName }
+
+        if existingNames.contains(name) {
+            // Radio buttons belonging to the same group can share the same fieldName
+            if case .radioButton = type {
+                let matchingFields = existingFields.filter { $0.fieldName == name }
+                let allAreRadio = matchingFields.allSatisfy { $0.widgetControlType == .radioButtonControl }
+                guard allAreRadio else {
+                    let error = PDFFormHelperError.duplicateFieldName(name: name)
+                    notifyDelegate { $0.pdfFormHelper(self, didFailWithError: error) }
+                    throw error
+                }
+            } else {
+                let error = PDFFormHelperError.duplicateFieldName(name: name)
+                notifyDelegate { $0.pdfFormHelper(self, didFailWithError: error) }
+                throw error
+            }
         }
 
         let page = try validatedPage(at: pageIndex)
         let annotation = createAnnotation(type: type, bounds: bounds, name: name, defaultValue: defaultValue)
-
-        fieldOperationQueue.sync {
-            page.addAnnotation(annotation)
-        }
+        page.addAnnotation(annotation)
 
         notifyDelegate { $0.pdfFormHelper(self, didAddFieldNamed: name, onPage: pageIndex) }
     }
@@ -375,21 +390,19 @@ final class PDFFormHelper: PDFFormHelperProtocol {
     /// Removes a form field by name from the document.
     ///
     /// - Parameter name: The field name to remove.
-    func removeField(named name: String) throws {
+    public func removeField(named name: String) throws {
         guard let document = currentDocument else {
             throw PDFFormHelperError.documentNotLoaded
         }
 
         var didRemove = false
 
-        fieldOperationQueue.sync {
-            for pageIndex in 0..<document.pageCount {
-                guard let page = document.page(at: pageIndex) else { continue }
-                if let annotation = page.annotations.first(where: { $0.fieldName == name }) {
-                    page.removeAnnotation(annotation)
-                    didRemove = true
-                    break
-                }
+        for pageIndex in 0..<document.pageCount {
+            guard let page = document.page(at: pageIndex) else { continue }
+            let matching = page.annotations.filter { $0.fieldName == name }
+            for annotation in matching {
+                page.removeAnnotation(annotation)
+                didRemove = true
             }
         }
 
@@ -401,17 +414,15 @@ final class PDFFormHelper: PDFFormHelperProtocol {
     }
 
     /// Removes all form fields from every page of the document.
-    func removeAllFields() throws {
+    public func removeAllFields() throws {
         guard let document = currentDocument else {
             throw PDFFormHelperError.documentNotLoaded
         }
 
-        fieldOperationQueue.sync {
-            for pageIndex in 0..<document.pageCount {
-                guard let page = document.page(at: pageIndex) else { continue }
-                let formAnnotations = page.annotations.filter { self.isFormField($0) }
-                formAnnotations.forEach { page.removeAnnotation($0) }
-            }
+        for pageIndex in 0..<document.pageCount {
+            guard let page = document.page(at: pageIndex) else { continue }
+            let formAnnotations = page.annotations.filter { self.isFormField($0) }
+            formAnnotations.forEach { page.removeAnnotation($0) }
         }
     }
 
@@ -422,11 +433,26 @@ final class PDFFormHelper: PDFFormHelperProtocol {
     /// - Parameters:
     ///   - name: The field name to update.
     ///   - value: The new value string.
-    func updateFieldValue(named name: String, value: String) throws {
-        let annotation = try field(named: name)
+    public func updateFieldValue(named name: String, value: String) throws {
+        let allFormFields = try allFields()
+        let matching = allFormFields.filter { $0.fieldName == name }
+        guard !matching.isEmpty else {
+            throw PDFFormHelperError.fieldNotFound(name: name)
+        }
 
-        fieldOperationQueue.sync {
-            annotation.widgetStringValue = value
+        for annotation in matching {
+            if annotation.widgetFieldType == .button && annotation.widgetControlType == .radioButtonControl {
+                let isSelected = (annotation.buttonWidgetStateString == value)
+                annotation.buttonWidgetState = isSelected ? .onState : .offState
+                annotation.widgetStringValue = isSelected ? value : "Off"
+            } else if annotation.widgetFieldType == .button && annotation.widgetControlType == .checkBoxControl {
+                let lower = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let isOn = ["true", "1", "yes", "on", "y"].contains(lower)
+                annotation.buttonWidgetState = isOn ? .onState : .offState
+                annotation.widgetStringValue = isOn ? "Yes" : "Off"
+            } else {
+                annotation.widgetStringValue = value
+            }
         }
 
         notifyDelegate { $0.pdfFormHelper(self, didUpdateFieldNamed: name) }
@@ -437,13 +463,9 @@ final class PDFFormHelper: PDFFormHelperProtocol {
     /// - Parameters:
     ///   - name: The field name to reposition.
     ///   - newBounds: The new frame rectangle in PDF page coordinates.
-    func updateFieldBounds(named name: String, newBounds: CGRect) throws {
+    public func updateFieldBounds(named name: String, newBounds: CGRect) throws {
         let annotation = try field(named: name)
-
-        fieldOperationQueue.sync {
-            annotation.bounds = newBounds
-        }
-
+        annotation.bounds = newBounds
         notifyDelegate { $0.pdfFormHelper(self, didUpdateFieldNamed: name) }
     }
 
@@ -452,7 +474,7 @@ final class PDFFormHelper: PDFFormHelperProtocol {
     /// - Parameter fieldValues: A dictionary mapping field names to their new values.
     /// - Returns: An array of field names that were not found (partial-success model).
     @discardableResult
-    func updateFieldValues(_ fieldValues: [String: String]) throws -> [String] {
+    public func updateFieldValues(_ fieldValues: [String: String]) throws -> [String] {
         guard currentDocument != nil else {
             throw PDFFormHelperError.documentNotLoaded
         }
@@ -460,14 +482,12 @@ final class PDFFormHelper: PDFFormHelperProtocol {
         var missingFields: [String] = []
         let allFormFields = try allFields()
 
-        fieldOperationQueue.sync {
-            for (name, value) in fieldValues {
-                if let annotation = allFormFields.first(where: { $0.fieldName == name }) {
-                    annotation.widgetStringValue = value
-                    notifyDelegate { $0.pdfFormHelper(self, didUpdateFieldNamed: name) }
-                } else {
-                    missingFields.append(name)
-                }
+        for (name, value) in fieldValues {
+            let matching = allFormFields.filter { $0.fieldName == name }
+            if matching.isEmpty {
+                missingFields.append(name)
+            } else {
+                try? updateFieldValue(named: name, value: value)
             }
         }
 
@@ -475,12 +495,20 @@ final class PDFFormHelper: PDFFormHelperProtocol {
     }
 
     /// Returns a dictionary of all current field names mapped to their values.
-    func allFieldValues() throws -> [String: String] {
+    public func allFieldValues() throws -> [String: String] {
         let fields = try allFields()
         var result: [String: String] = [:]
         for annotation in fields {
             guard let name = annotation.fieldName else { continue }
-            result[name] = annotation.widgetStringValue ?? ""
+            if annotation.widgetFieldType == .button && annotation.widgetControlType == .radioButtonControl {
+                if annotation.buttonWidgetState == .onState {
+                    result[name] = annotation.buttonWidgetStateString.isEmpty ? (annotation.widgetStringValue ?? "") : annotation.buttonWidgetStateString
+                } else if result[name] == nil {
+                    result[name] = ""
+                }
+            } else {
+                result[name] = annotation.widgetStringValue ?? ""
+            }
         }
         return result
     }
@@ -494,7 +522,7 @@ final class PDFFormHelper: PDFFormHelperProtocol {
     /// - Parameter url: Destination file URL. If `nil`, saves to a default drafts directory.
     /// - Returns: The URL where the draft was saved.
     @discardableResult
-    func saveDraft(to url: URL? = nil) throws -> URL {
+    public func saveDraft(to url: URL? = nil) throws -> URL {
         guard let document = currentDocument else {
             let error = PDFFormHelperError.documentNotLoaded
             notifyDelegate { $0.pdfFormHelper(self, didFailWithError: error) }
@@ -518,22 +546,22 @@ final class PDFFormHelper: PDFFormHelperProtocol {
     ///
     /// - Returns: The reloaded `PDFDocument`.
     @discardableResult
-    func reopenLastDraft() throws -> PDFDocument {
+    public func reopenLastDraft() throws -> PDFDocument {
         guard let draftURL = lastDraftURL else {
-            throw PDFFormHelperError.invalidFileURL
+            throw PDFFormHelperError.noDraftAvailable
         }
         return try loadDocument(from: draftURL)
     }
 
     // MARK: - Save Flattened (Non-Editable)
 
-    /// Saves the document as a flattened PDF — all field values are baked into
+    /// Saves the document as a flattened PDF — all field values and stamps are baked into
     /// the page content and are no longer interactive.
     ///
     /// - Parameter url: Destination file URL for the flattened output.
     /// - Returns: The URL where the flattened PDF was saved.
     @discardableResult
-    func saveFlattened(to url: URL) throws -> URL {
+    public func saveFlattened(to url: URL) throws -> URL {
         guard let document = currentDocument else {
             let error = PDFFormHelperError.documentNotLoaded
             notifyDelegate { $0.pdfFormHelper(self, didFailWithError: error) }
@@ -549,7 +577,7 @@ final class PDFFormHelper: PDFFormHelperProtocol {
 
         var firstPageBounds = CGRect(x: 0, y: 0, width: 612, height: 792)
         if let firstPage = document.page(at: 0) {
-            firstPageBounds = firstPage.bounds(for: .mediaBox)
+            firstPageBounds = firstPage.bounds(for: .cropBox)
         }
 
         guard let context = CGContext(consumer: consumer, mediaBox: &firstPageBounds, nil) else {
@@ -560,9 +588,16 @@ final class PDFFormHelper: PDFFormHelperProtocol {
 
         for pageIndex in 0..<document.pageCount {
             guard let page = document.page(at: pageIndex) else { continue }
-            var pageRect = page.bounds(for: .mediaBox)
+            var pageRect = page.bounds(for: .cropBox)
             context.beginPage(mediaBox: &pageRect)
-            page.draw(with: .mediaBox, to: context)
+
+            context.saveGState()
+
+            // PDFPage.draw(with:to:) inherently applies the page's intrinsic rotation
+            // and coordinate space for the specified display box.
+            page.draw(with: .cropBox, to: context)
+
+            context.restoreGState()
             context.endPage()
         }
 
@@ -590,7 +625,7 @@ final class PDFFormHelper: PDFFormHelperProtocol {
     /// - Parameters:
     ///   - image: The signature `UIImage` captured from a canvas.
     ///   - fieldName: The name of the signature field to stamp onto.
-    func addSignatureImage(_ image: UIImage, toFieldNamed fieldName: String) throws {
+    public func addSignatureImage(_ image: UIImage, toFieldNamed fieldName: String) throws {
         guard let document = currentDocument else {
             throw PDFFormHelperError.documentNotLoaded
         }
@@ -611,26 +646,21 @@ final class PDFFormHelper: PDFFormHelperProtocol {
             throw PDFFormHelperError.fieldNotFound(name: fieldName)
         }
 
-        let signatureBounds = annotation.bounds
-
-        fieldOperationQueue.sync {
-            page.removeAnnotation(annotation)
-        }
-
-        guard image.cgImage != nil else {
+        let normalized = image.normalizedImage()
+        guard normalized.cgImage != nil else {
             throw PDFFormHelperError.signatureStampFailed
         }
 
+        let signatureBounds = annotation.bounds
+        page.removeAnnotation(annotation)
+
         let imageAnnotation = ImageStampAnnotation(
             bounds: signatureBounds,
-            image: image,
+            image: normalized,
             fieldName: fieldName
         )
 
-        fieldOperationQueue.sync {
-            page.addAnnotation(imageAnnotation)
-        }
-
+        page.addAnnotation(imageAnnotation)
         notifyDelegate { $0.pdfFormHelper(self, didUpdateFieldNamed: fieldName) }
     }
 
@@ -638,35 +668,33 @@ final class PDFFormHelper: PDFFormHelperProtocol {
     ///
     /// - Parameter fieldName: The signature field name.
     /// - Returns: `true` if the field exists as a stamp (signed), `false` otherwise.
-    func isSignatureApplied(toFieldNamed fieldName: String) -> Bool {
+    public func isSignatureApplied(toFieldNamed fieldName: String) -> Bool {
         guard let document = currentDocument else { return false }
-        return fieldOperationQueue.sync {
-            for pageIndex in 0..<document.pageCount {
-                guard let page = document.page(at: pageIndex) else { continue }
-                if let annotation = page.annotations.first(where: { $0.fieldName == fieldName }),
-                   annotation.type == "Stamp" || annotation is ImageStampAnnotation {
-                    return true
-                }
+        for pageIndex in 0..<document.pageCount {
+            guard let page = document.page(at: pageIndex) else { continue }
+            if let annotation = page.annotations.first(where: { $0.fieldName == fieldName }),
+               annotation.type == "Stamp" || annotation is ImageStampAnnotation || annotation.value(forAnnotationKey: PDFAnnotationKey(rawValue: "/PDFFormHelperSignatureData")) != nil {
+                return true
             }
-            return false
         }
+        return false
     }
 
     /// Convenience alias maintaining backward compatibility.
-    func isSignatureApplied(fieldName: String) -> Bool {
+    public func isSignatureApplied(fieldName: String) -> Bool {
         isSignatureApplied(toFieldNamed: fieldName)
     }
 
     // MARK: - Draft Management
 
     /// Returns the default drafts directory URL.
-    func draftsDirectoryURL(fileManager: FileManager = .default) -> URL {
+    public func draftsDirectoryURL(fileManager: FileManager = .default) -> URL {
         let documentsDir = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first ?? URL(fileURLWithPath: NSTemporaryDirectory())
         return documentsDir.appendingPathComponent("PDFDrafts", isDirectory: true)
     }
 
     /// Property shortcut for the default drafts directory.
-    var draftsDirectoryURL: URL {
+    public var draftsDirectoryURL: URL {
         draftsDirectoryURL(fileManager: .default)
     }
 
@@ -674,7 +702,7 @@ final class PDFFormHelper: PDFFormHelperProtocol {
     ///
     /// - Parameter fileManager: File manager instance (default: `.default`).
     /// - Returns: An array of file URLs sorted by modification date (newest first).
-    func listDrafts(fileManager: FileManager = .default) -> [URL] {
+    public func listDrafts(fileManager: FileManager = .default) -> [URL] {
         let draftsDir = draftsDirectoryURL(fileManager: fileManager)
 
         guard fileManager.fileExists(atPath: draftsDir.path) else { return [] }
@@ -705,7 +733,7 @@ final class PDFFormHelper: PDFFormHelperProtocol {
     /// - Parameters:
     ///   - url: The file URL of the draft to delete.
     ///   - fileManager: File manager instance (default: `.default`).
-    func deleteDraft(at url: URL, fileManager: FileManager = .default) throws {
+    public func deleteDraft(at url: URL, fileManager: FileManager = .default) throws {
         guard fileManager.fileExists(atPath: url.path) else {
             throw PDFFormHelperError.invalidFileURL
         }
@@ -719,7 +747,7 @@ final class PDFFormHelper: PDFFormHelperProtocol {
     /// Deletes all drafts from the drafts directory.
     ///
     /// - Parameter fileManager: File manager instance (default: `.default`).
-    func deleteAllDrafts(fileManager: FileManager = .default) throws {
+    public func deleteAllDrafts(fileManager: FileManager = .default) throws {
         let drafts = listDrafts(fileManager: fileManager)
         for draft in drafts {
             try fileManager.removeItem(at: draft)
@@ -730,13 +758,14 @@ final class PDFFormHelper: PDFFormHelperProtocol {
     // MARK: - Utilities
 
     /// Returns the raw `Data` of the current document, or `nil` if not loaded.
-    func currentDocumentData() -> Data? {
+    public func currentDocumentData() -> Data? {
         currentDocument?.dataRepresentation()
     }
 
     /// Prints a summary of all fields to the console for debugging.
-    func debugPrintFields() {
+    public func debugPrintFields() {
         guard let document = currentDocument else {
+            print("[PDFFormHelper] No document loaded.")
             return
         }
         for pageIndex in 0..<document.pageCount {
@@ -747,7 +776,7 @@ final class PDFFormHelper: PDFFormHelperProtocol {
                 let name = annotation.fieldName ?? "(unnamed)"
                 let value = annotation.widgetStringValue ?? "(empty)"
                 let type = annotation.widgetFieldType.rawValue
-                _ = "\(name) [\(type)] = \(value)"
+                print("[PDFFormHelper] Page \(pageIndex + 1): \(name) [type=\(type)] = \"\(value)\"")
             }
         }
     }
@@ -773,17 +802,38 @@ private extension PDFFormHelper {
 
     /// Determines whether an annotation is an interactive form field or a signature stamp.
     func isFormField(_ annotation: PDFAnnotation) -> Bool {
-        let annotationType = annotation.type ?? ""
-
-        if annotationType == PDFAnnotationSubtype.widget.rawValue {
-            return true
-        }
-
         if annotation is ImageStampAnnotation {
             return true
         }
-
+        if annotation.value(forAnnotationKey: PDFAnnotationKey(rawValue: "/PDFFormHelperSignatureData")) != nil {
+            return true
+        }
+        if let type = annotation.type?.replacingOccurrences(of: "/", with: "").lowercased(),
+           type == "widget" {
+            return true
+        }
+        if annotation.fieldName != nil && !annotation.widgetFieldType.rawValue.isEmpty {
+            return true
+        }
         return false
+    }
+
+    /// Rehydrates custom ImageStampAnnotations from PDF annotation dictionaries when loading documents.
+    func rehydrateCustomAnnotations(in document: PDFDocument) {
+        for pageIndex in 0..<document.pageCount {
+            guard let page = document.page(at: pageIndex) else { continue }
+            let annotations = page.annotations
+            for annotation in annotations {
+                if !(annotation is ImageStampAnnotation),
+                   let data = annotation.value(forAnnotationKey: PDFAnnotationKey(rawValue: "/PDFFormHelperSignatureData")) as? Data,
+                   let image = UIImage(data: data),
+                   let fieldName = annotation.fieldName {
+                    let stamp = ImageStampAnnotation(bounds: annotation.bounds, image: image, fieldName: fieldName)
+                    page.removeAnnotation(annotation)
+                    page.addAnnotation(stamp)
+                }
+            }
+        }
     }
 
     /// Factory method — creates a `PDFAnnotation` for the specified field type.
@@ -793,33 +843,41 @@ private extension PDFFormHelper {
         name: String,
         defaultValue: String?
     ) -> PDFAnnotation {
-        let annotation: PDFAnnotation
+        let annotation = PDFAnnotation(bounds: bounds, forType: .widget, withProperties: nil)
 
         switch type {
-        case .text:
-            annotation = PDFAnnotation(bounds: bounds, forType: .widget, withProperties: nil)
+        case .text(let isMultiline):
             annotation.widgetFieldType = .text
-            annotation.isMultiline = false
+            annotation.isMultiline = isMultiline
             if let defaultValue { annotation.widgetStringValue = defaultValue }
 
         case .checkbox:
-            annotation = PDFAnnotation(bounds: bounds, forType: .widget, withProperties: nil)
             annotation.widgetFieldType = .button
-            if let defaultValue { annotation.widgetStringValue = defaultValue }
+            annotation.widgetControlType = .checkBoxControl
+            if let defaultValue {
+                let lower = defaultValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let isOn = ["true", "1", "yes", "on", "y"].contains(lower)
+                annotation.buttonWidgetState = isOn ? .onState : .offState
+                annotation.widgetStringValue = isOn ? "Yes" : "Off"
+            }
 
-        case .radioButton:
-            annotation = PDFAnnotation(bounds: bounds, forType: .widget, withProperties: nil)
+        case .radioButton(let stateValue):
             annotation.widgetFieldType = .button
-            if let defaultValue { annotation.widgetStringValue = defaultValue }
+            annotation.widgetControlType = .radioButtonControl
+            annotation.buttonWidgetStateString = stateValue
+            if let defaultValue {
+                let lower = defaultValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let isOn = (defaultValue == stateValue) || ["true", "1", "yes", "on"].contains(lower)
+                annotation.buttonWidgetState = isOn ? .onState : .offState
+                annotation.widgetStringValue = isOn ? stateValue : "Off"
+            }
 
         case .choice(let options):
-            annotation = PDFAnnotation(bounds: bounds, forType: .widget, withProperties: nil)
             annotation.widgetFieldType = .choice
             annotation.choices = options
             if let defaultValue { annotation.widgetStringValue = defaultValue }
 
         case .signature:
-            annotation = PDFAnnotation(bounds: bounds, forType: .widget, withProperties: nil)
             annotation.widgetFieldType = .signature
             annotation.backgroundColor = UIColor(red: 0.95, green: 0.97, blue: 1.0, alpha: 1.0)
         }
@@ -866,34 +924,69 @@ private extension PDFFormHelper {
 
 /// Custom `PDFAnnotation` subclass that draws a `UIImage` as its appearance.
 /// Used to stamp signature images onto PDF pages while preserving the field name.
-final class ImageStampAnnotation: PDFAnnotation {
+open class ImageStampAnnotation: PDFAnnotation {
 
     // MARK: - Properties
 
-    private let stampImage: UIImage
+    private var stampImage: UIImage?
 
     // MARK: - Init
 
-    init(bounds: CGRect, image: UIImage, fieldName: String) {
-        self.stampImage = image
+    public init(bounds: CGRect, image: UIImage, fieldName: String) {
+        let normalized = image.normalizedImage()
+        self.stampImage = normalized
         super.init(bounds: bounds, forType: .stamp, withProperties: nil)
         self.fieldName = fieldName
+        if let pngData = normalized.pngData() {
+            setValue(pngData, forAnnotationKey: PDFAnnotationKey(rawValue: "/PDFFormHelperSignatureData"))
+        }
     }
 
-    required init?(coder: NSCoder) {
-        self.stampImage = UIImage()
+    public required init?(coder: NSCoder) {
         super.init(coder: coder)
+        if let data = value(forAnnotationKey: PDFAnnotationKey(rawValue: "/PDFFormHelperSignatureData")) as? Data,
+           let restored = UIImage(data: data) {
+            self.stampImage = restored.normalizedImage()
+        }
     }
 
     // MARK: - Drawing
 
-    override func draw(with box: PDFDisplayBox, in context: CGContext) {
+    override open func draw(with box: PDFDisplayBox, in context: CGContext) {
         super.draw(with: box, in: context)
 
+        if stampImage == nil,
+           let data = value(forAnnotationKey: PDFAnnotationKey(rawValue: "/PDFFormHelperSignatureData")) as? Data,
+           let restored = UIImage(data: data) {
+            self.stampImage = restored.normalizedImage()
+        }
+
+        guard let image = stampImage, let cgImage = image.cgImage else { return }
+
         context.saveGState()
-        UIGraphicsPushContext(context)
-        stampImage.draw(in: bounds)
-        UIGraphicsPopContext()
+        // PDF coordinates have origin at bottom-left with Y pointing up.
+        // UIKit images expect top-left origin with Y pointing down.
+        // We translate to the annotation frame's top-left in PDF space and flip Y.
+        context.translateBy(x: bounds.origin.x, y: bounds.origin.y + bounds.height)
+        context.scaleBy(x: 1.0, y: -1.0)
+        let drawingRect = CGRect(x: 0, y: 0, width: bounds.width, height: bounds.height)
+        context.draw(cgImage, in: drawingRect)
         context.restoreGState()
+    }
+}
+
+// MARK: - UIImage Normalization Extension
+
+public extension UIImage {
+    /// Returns an image normalized to `.up` orientation so drawing cgImage or raw bytes preserves visual orientation.
+    func normalizedImage() -> UIImage {
+        if imageOrientation == .up {
+            return self
+        }
+        UIGraphicsBeginImageContextWithOptions(size, false, scale)
+        draw(in: CGRect(origin: .zero, size: size))
+        let normalized = UIGraphicsGetImageFromCurrentImageContext() ?? self
+        UIGraphicsEndImageContext()
+        return normalized
     }
 }
