@@ -27,6 +27,7 @@ A powerful, thread-safe, singleton-based **PDFKit** utility for iOS to create, p
 - [📐 PDF Coordinates & Field Geometry](#-pdf-coordinates--field-geometry)
 - [🛠️ API Reference](#️-api-reference)
 - [⚠️ Error Handling](#️-error-handling)
+- [⬆️ Upgrading from 1.x to 2.0](#️-upgrading-from-1x-to-20)
 - [🧪 Running Unit Tests](#-running-unit-tests)
 - [🤝 Contributing](#-contributing)
 - [📄 License](#-license)
@@ -45,7 +46,7 @@ A powerful, thread-safe, singleton-based **PDFKit** utility for iOS to create, p
 - 💾 **Draft Persistence**: Save editable PDF drafts with form annotations preserved, list saved drafts, and reopen previous sessions.
 - 🖨️ **Rotation-Aware PDF Flattening**: Export non-editable, flattened PDFs with field values, signatures, and page rotations (0°, 90°, 180°, 270°) baked directly into the document content.
 - ⚡ **Thread Safety**: Fully isolated to `@MainActor` to prevent race conditions between PDFKit, UIKit rendering, and background tasks.
-- 🧩 **Protocol Abstraction**: Conforms to `PDFFormHelperProtocol` for clean dependency injection and mockability in unit tests.
+- 🧩 **Protocol Abstraction**: Conforms to `PDFFormHelperProtocol` for clean dependency injection and mockability in unit tests. `PDFFormHelper()` creates an independent instance, which a mock can also pass to delegate callbacks.
 - 📡 **Delegate Callbacks**: Comprehensive lifecycle events via `PDFFormHelperDelegate`.
 
 ---
@@ -67,7 +68,7 @@ Add `PDFFormHelper` to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/bhargavkukadiya/PDFFormHelper.git", from: "1.0.0")
+    .package(url: "https://github.com/bhargavkukadiya/PDFFormHelper.git", from: "2.0.0")
 ]
 ```
 
@@ -78,7 +79,7 @@ Or in Xcode:
 
 ### Manual
 
-Drag and drop `Sources/PDFFormHelper/PDFFormHelper.swift` directly into your Xcode project.
+Drag and drop both Swift files from `Sources/PDFFormHelper` into your Xcode project. If your app has no privacy manifest yet, add `PrivacyInfo.xcprivacy` too; otherwise copy its file timestamp entry into yours.
 
 ---
 
@@ -101,9 +102,14 @@ let document = try PDFFormHelper.shared.loadBundledDocument(named: "ApplicationF
 // From raw Data
 let document = try PDFFormHelper.shared.loadDocument(from: pdfData)
 
+// Password-protected PDF (also for Data, app bundles and downloads)
+let document = try PDFFormHelper.shared.loadDocument(from: fileURL, password: "secret")
+
 // Download from remote URL (async)
 let document = try await PDFFormHelper.shared.downloadDocument(from: remoteURL)
 ```
+
+A download is discarded with `.downloadSuperseded` if you open, request or close another document before it finishes.
 
 ---
 
@@ -207,13 +213,22 @@ let missingFields = try helper.updateFieldValues([
     "agreeToTerms": "true",
     "country": "Canada"
 ])
+
+// Move a field, or one button of a radio group
+try helper.updateFieldBounds(named: "fullName", newBounds: CGRect(x: 50, y: 650, width: 250, height: 30))
+try helper.updateFieldBounds(named: "paymentMethod", stateValue: "PayPal", newBounds: CGRect(x: 150, y: 400, width: 20, height: 20))
+
+// Move the second of several fields with the same name
+try helper.updateFieldBounds(named: "initials", occurrence: 1, newBounds: CGRect(x: 400, y: 60, width: 60, height: 20))
 ```
+
+Radio groups and dropdowns only accept their own options and throw `.invalidFieldValue` for anything else. Pass an empty string to clear them. A ticked checkbox reads back as its on-state name, which is `"Yes"` for checkboxes made with this library.
 
 ---
 
 ### 5. Stamp a Signature Image
 
-Apply a signature captured from a drawing canvas or `PKCanvasView`:
+Apply a signature captured from a drawing canvas or `PKCanvasView`. It is scaled to fit the field without being stretched, and is upright for the reader even on rotated pages:
 
 ```swift
 let signatureImage: UIImage = ... // Signature image from canvas
@@ -244,6 +259,10 @@ let drafts = helper.listDrafts()
 // Delete a draft
 try helper.deleteDraft(at: draftURL)
 ```
+
+Saved drafts list their fields in the document's `/AcroForm`, and each radio group is one field, so other PDF software can read them. In password-protected drafts, radio buttons are still saved as separate fields. This library reads their selection correctly, but other software may not. Fields you remove are erased from the saved file together with their values.
+
+A draft of a PDF you opened with a password needs the same password to open. PDFKit cannot write AES-256, so drafts of such files are protected with weaker 128-bit RC4 encryption, and only the password you opened the file with works on them. `saveFlattened(to:)` always writes a new PDF without a password.
 
 #### Export Final Flattened PDF (Fields baked into page with rotation support):
 ```swift
@@ -322,15 +341,15 @@ struct PDFFormScreen: View {
         VStack {
             if let document {
                 PDFKitRepresentedView(document: document)
+            } else if let errorMessage {
+                Text(errorMessage)
             } else {
                 ProgressView("Loading PDF...")
             }
         }
         .task {
             do {
-                if let url = Bundle.main.url(forResource: "SampleForm", withExtension: "pdf") {
-                    document = try PDFFormHelper.shared.loadDocument(from: url)
-                }
+                document = try PDFFormHelper.shared.loadBundledDocument(named: "SampleForm")
             } catch {
                 errorMessage = error.localizedDescription
             }
@@ -350,7 +369,7 @@ PDFKit uses standard PDF page coordinate geometry:
 - **Units**: Points (`1 point = 1/72 inch`). A standard US Letter page is `612 × 792` points.
 
 > [!TIP]
-> When adding fields near the top of a standard US Letter page (height 792 pt), use Y-coordinates between `600` and `750`. `PDFFormHelper` and `ImageStampAnnotation` automatically handle coordinate inversion during signature stamping and rendering.
+> When adding fields near the top of a standard US Letter page (height 792 pt), use Y-coordinates between `600` and `750`. Signature images take the page's crop box and rotation into account automatically.
 
 ---
 
@@ -359,6 +378,9 @@ PDFKit uses standard PDF page coordinate geometry:
 | Method / Property | Description |
 | :--- | :--- |
 | `loadDocument(from:)` | Loads a PDF from a local file URL or raw `Data`. |
+| `loadDocument(from:password:)` | Loads a password-protected PDF. |
+| `loadBundledDocument(..., password:)` | Loads a password-protected PDF bundled within the app. |
+| `downloadDocument(from:password:)` | Downloads and loads a password-protected PDF. |
 | `loadBundledDocument(...)` | Loads a PDF bundled within the app. |
 | `downloadDocument(from:)` | Asynchronously downloads and loads a remote PDF. |
 | `unloadDocument()` | Unloads the active document and resets state. |
@@ -372,12 +394,16 @@ PDFKit uses standard PDF page coordinate geometry:
 | `removeField(named:)` | Removes a field (or all radio buttons in a group) by name. |
 | `removeAllFields()` | Removes all form fields across all pages. |
 | `updateFieldValue(...)` | Updates the string value or radio selection of a named field. |
-| `updateFieldBounds(...)` | Updates the `CGRect` bounding box of a named field. |
+| `updateFieldBounds(named:newBounds:)` | Updates the `CGRect` bounding box of a named field. |
+| `updateFieldBounds(named:stateValue:newBounds:)` | Updates the bounding box of one button in a radio group. |
+| `updateFieldBounds(named:occurrence:newBounds:)` | Updates the bounding box of one of several fields with the same name. |
+| `renameRadioButtons(named:stateValues:)` | Gives the buttons of a radio group new state values. |
 | `updateFieldValues(...)` | Batch-updates multiple fields; returns missing names. |
 | `saveDraft(to:)` | Saves an editable PDF draft preserving form fields and signatures. |
 | `reopenLastDraft()` | Reopens the most recently saved draft. |
 | `saveFlattened(to:)` | Renders a flattened, non-editable PDF with full rotation support. |
 | `addSignatureImage(...)` | Replaces a signature widget with an image stamp annotation. |
+| `currentDocumentData()` | Returns the current document as `Data`, the way `saveDraft` would write it. |
 | `isSignatureApplied(...)` | Returns `true` if a field has been stamped with a signature. |
 | `listDrafts()` | Returns all saved draft URLs sorted by modification date. |
 | `deleteDraft(at:)` | Deletes a specific draft file. |
@@ -396,9 +422,43 @@ PDFKit uses standard PDF page coordinate geometry:
 - `.duplicateFieldName(name)` — A field with that name already exists.
 - `.noDraftAvailable` — Attempted `reopenLastDraft()` when no draft was saved.
 - `.invalidFileURL` — Given file URL is unreachable or not a valid PDF.
+- `.documentLocked` — The PDF needs a password, or the given one is wrong.
+- `.downloadFailed(underlyingError)` — The network request failed or the server returned an error.
+- `.downloadSuperseded` — Another document was opened, requested or closed during the download.
+- `.invalidFieldValue(name, value)` — A radio group or dropdown has no such option.
+- `.ambiguousFieldName(name)` — Several fields share the name; pass a `stateValue` or an `occurrence` to move one.
+- `.stateValueCountMismatch(name, buttonCount)` — `renameRadioButtons` needs exactly one value per button.
+- `.notASignatureField(name)` — Tried to sign a field of another kind.
+- `.changesNotAllowed` — The PDF's permissions forbid adding, signing or removing fields. Filling in existing fields may still be allowed.
 - `.signatureStampFailed` — The signature image is invalid or missing `cgImage`.
 - `.draftSaveFailed(underlyingError)` — Failed writing draft to disk.
+- `.draftDeleteFailed(underlyingError)` — Failed deleting a draft from disk.
 - `.flattenedSaveFailed(underlyingError)` — Failed rendering or writing flattened PDF.
+
+---
+
+## ⬆️ Upgrading from 1.x to 2.0
+
+Most apps only need to handle a few new errors. These calls behave differently:
+
+- **Errors**: `PDFFormHelperError` has new cases, so a `switch` without `default` needs updating. Every failure now also reaches the delegate's `didFailWithError`.
+- **Password-protected PDFs**: loading one without its password throws `.documentLocked`. Pass the password to `loadDocument(from:password:)` instead of unlocking the returned document yourself.
+- **Downloads**: failures throw `.downloadFailed` instead of `.invalidFileURL` or a raw `URLError`. A download overtaken by another document throws `.downloadSuperseded`.
+- **Radio groups and dropdowns**: a value that is not among the options throws `.invalidFieldValue`. `updateFieldValues(_:)` then changes nothing at all.
+- **Choice fields**: new ones are dropdowns instead of scrolling lists.
+- **Checkboxes**: a ticked checkbox from another tool reads back as its own on-state name instead of `"Yes"`.
+- **Moving fields**: `updateFieldBounds(named:newBounds:)` throws `.ambiguousFieldName` if several fields share the name. Add a `stateValue` or an `occurrence`.
+- **Signatures**: only signature fields can be signed; others throw `.notASignatureField`. Images keep their proportions and are no longer upside down, so remove any workaround that flips them.
+- **Restricted PDFs**: adding, signing or removing fields throws `.changesNotAllowed` if the PDF's permissions forbid it. Before, the call did nothing.
+- **Mocks**: types that conform to `PDFFormHelperProtocol` still compile, because the new requirements have default implementations.
+
+### Drafts saved by 1.x
+
+Version 1.x did not save the state values of radio buttons, so every button in such a draft is called `"Yes"` and choosing an option throws `.invalidFieldValue`. Repair each group once after loading the draft, listing the values in the order of `allFields()`. The selection is kept:
+
+```swift
+try helper.renameRadioButtons(named: "paymentMethod", stateValues: ["CreditCard", "PayPal"])
+```
 
 ---
 
