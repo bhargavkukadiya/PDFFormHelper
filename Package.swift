@@ -16,7 +16,8 @@ let package = Package(
         .target(
             name: "PDFFormHelper",
             dependencies: [],
-            path: "Sources/PDFFormHelper"
+            path: "Sources/PDFFormHelper",
+            resources: [.process("PrivacyInfo.xcprivacy")]
         ),
         .testTarget(
             name: "PDFFormHelperTests",
