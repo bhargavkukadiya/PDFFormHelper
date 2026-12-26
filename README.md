@@ -4,7 +4,7 @@
 [![Platform](https://img.shields.io/badge/Platform-iOS%2015.0%2B-blue.svg?style=flat-square)](https://developer.apple.com/ios/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg?style=flat-square)](LICENSE)
 
-A powerful, thread-safe, singleton-based **PDFKit** utility for iOS to create, populate, sign, persist, and flatten PDF AcroForms with ease.
+A **PDFKit** utility for iOS to create, fill, stamp signature images on, save, and flatten PDF AcroForms. Main-actor isolated, Swift 6 ready.
 
 ---
 
